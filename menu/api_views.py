@@ -12,6 +12,16 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import Categoria, Plato, SesionUsuario
 from .serializers import CategoriaSerializer, PlatoSerializer
 
+SESSION_LIFETIME = timedelta(days=7)
+
+
+def _blacklist_if_possible(token_obj):
+    if hasattr(token_obj, 'blacklist'):
+        try:
+            token_obj.blacklist()
+        except AttributeError:
+            pass
+
 
 class LoginJWTView(APIView):
     """
@@ -42,12 +52,12 @@ class LoginJWTView(APIView):
         refresh = RefreshToken.for_user(user)
         access_token = refresh.access_token
 
-        session_key = request.session.session_key
-        if not session_key:
+        request.session.set_expiry(int(SESSION_LIFETIME.total_seconds()))
+        if not request.session.session_key:
             request.session.save()
-            session_key = request.session.session_key
+        session_key = request.session.session_key
 
-        expira_en = timezone.now() + timedelta(days=7)
+        expira_en = timezone.now() + SESSION_LIFETIME
         SesionUsuario.objects.update_or_create(
             session_key=session_key,
             defaults={
@@ -67,6 +77,7 @@ class LoginJWTView(APIView):
                 'user_id': user.pk,
                 'username': user.username,
                 'session_key': session_key,
+                'expires_at': expira_en.isoformat(),
             },
             status=status.HTTP_200_OK,
         )
@@ -76,8 +87,8 @@ class RefreshJWTView(APIView):
     """
     POST /api/token/refresh/
     Body: {"refresh": "<refresh_token>"}
-    Valida el refresh token y que la sesión en MySQL no esté revocada;
-    entrega un nuevo Access Token.
+    Valida el refresh token y que la sesión en MySQL esté vigente y no revocada;
+    entrega un nuevo Access Token (y rota Refresh Token si está habilitado).
     """
 
     permission_classes = [AllowAny]
@@ -99,10 +110,11 @@ class RefreshJWTView(APIView):
             )
 
         refresh_jti = str(refresh.get('jti', ''))
+        ahora = timezone.now()
         sesion = SesionUsuario.objects.filter(
             refresh_jti=refresh_jti,
             revocada=False,
-            expira_en__gt=timezone.now(),
+            expira_en__gt=ahora,
         ).first()
 
         if not sesion:
@@ -112,16 +124,31 @@ class RefreshJWTView(APIView):
             )
 
         new_access = refresh.access_token
-        sesion.access_jti = str(new_access['jti'])
-        sesion.save(update_fields=['access_jti'])
+        payload = {'access': str(new_access)}
 
-        return Response({'access': str(new_access)}, status=status.HTTP_200_OK)
+        from django.conf import settings as dj_settings
+        simple_jwt_cfg = getattr(dj_settings, 'SIMPLE_JWT', {})
+        if simple_jwt_cfg.get('ROTATE_REFRESH_TOKENS'):
+            user_id = refresh.get('user_id')
+            if simple_jwt_cfg.get('BLACKLIST_AFTER_ROTATION'):
+                _blacklist_if_possible(refresh)
+            rotated_refresh = RefreshToken.for_user(sesion.usuario) if user_id else refresh
+            payload['refresh'] = str(rotated_refresh)
+            sesion.refresh_jti = str(rotated_refresh['jti'])
+            sesion.access_jti = str(rotated_refresh.access_token['jti'])
+            payload['access'] = str(rotated_refresh.access_token)
+            sesion.save(update_fields=['refresh_jti', 'access_jti'])
+        else:
+            sesion.access_jti = str(new_access['jti'])
+            sesion.save(update_fields=['access_jti'])
+
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class LogoutJWTView(APIView):
     """
     POST /api/token/logout/
-    Revoca la sesión en MySQL (por refresh token o por session_key / usuario).
+    Revoca la sesión en MySQL (por refresh token o todas las sesiones activas del usuario).
     """
 
     permission_classes = [IsAuthenticated]
@@ -133,17 +160,31 @@ class LogoutJWTView(APIView):
         if refresh_raw:
             try:
                 refresh = RefreshToken(refresh_raw)
-                jti = str(refresh.get('jti', ''))
-                for sesion in SesionUsuario.objects.filter(usuario=request.user, refresh_jti=jti, revocada=False):
-                    sesion.revocar()
-                    revocados += 1
             except TokenError:
                 return Response(
                     {"detail": "Refresh token inválido o vencido."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+            jti = str(refresh.get('jti', ''))
+            sesiones = SesionUsuario.objects.filter(
+                usuario=request.user,
+                refresh_jti=jti,
+                revocada=False,
+            )
+            if not sesiones.exists():
+                return Response(
+                    {"detail": "No se encontró una sesión activa asociada a ese refresh token para el usuario actual."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            _blacklist_if_possible(refresh)
+            for sesion in sesiones:
+                sesion.revocar()
+                revocados += 1
         else:
-            for sesion in SesionUsuario.objects.filter(usuario=request.user, revocada=False):
+            sesiones = SesionUsuario.objects.filter(usuario=request.user, revocada=False)
+            for sesion in sesiones:
                 sesion.revocar()
                 revocados += 1
 

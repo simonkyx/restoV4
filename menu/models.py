@@ -1,12 +1,22 @@
 from django.conf import settings
-from django.core.validators import MaxValueValidator, MinLengthValidator, MinValueValidator, RegexValidator
+from django.core.validators import (
+    MaxValueValidator,
+    MinLengthValidator,
+    MinValueValidator,
+    RegexValidator,
+)
 from django.db import models
 from django.utils import timezone
 
 
-solo_letras = RegexValidator(
+solo_letras_categoria = RegexValidator(
     regex=r'^[a-zA-ZáéíóúÁÉÍÓÚñÑ\s]+$',
-    message="El nombre solo puede contener letras y espacios."
+    message="El nombre de la categoría solo puede contener letras y espacios.",
+)
+
+nombre_plato_valido = RegexValidator(
+    regex=r'^[a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s\-(),.]+$',
+    message="El nombre del plato contiene caracteres no permitidos.",
 )
 
 
@@ -14,7 +24,10 @@ class Categoria(models.Model):
     nombre = models.CharField(
         max_length=50,
         unique=True,
-        validators=[MinLengthValidator(3, message="El nombre debe tener al menos 3 caracteres."), solo_letras],
+        validators=[
+            MinLengthValidator(3, message="El nombre debe tener al menos 3 caracteres."),
+            solo_letras_categoria,
+        ],
     )
 
     class Meta:
@@ -27,7 +40,10 @@ class Categoria(models.Model):
 class Plato(models.Model):
     nombre = models.CharField(
         max_length=100,
-        validators=[MinLengthValidator(3, message="El nombre debe tener al menos 3 caracteres."), solo_letras]
+        validators=[
+            MinLengthValidator(3, message="El nombre debe tener al menos 3 caracteres."),
+            nombre_plato_valido,
+        ],
     )
     descripcion = models.TextField(blank=True, max_length=500)
     precio = models.IntegerField(
@@ -45,6 +61,9 @@ class Plato(models.Model):
         related_name='platos',
     )
 
+    class Meta:
+        ordering = ['nombre']
+
     def __str__(self):
         return self.nombre
 
@@ -56,8 +75,8 @@ class SesionUsuario(models.Model):
         related_name='sesiones_registradas',
     )
     session_key = models.CharField(max_length=64, unique=True)
-    refresh_jti = models.CharField(max_length=255, unique=True)
-    access_jti = models.CharField(max_length=255, blank=True, default='')
+    refresh_jti = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    access_jti = models.CharField(max_length=255, blank=True, default='', db_index=True)
     creada_en = models.DateTimeField(auto_now_add=True)
     expira_en = models.DateTimeField()
     revocada = models.BooleanField(default=False)
@@ -75,6 +94,13 @@ class SesionUsuario(models.Model):
             self.revocada = True
             self.revocada_en = timezone.now()
             self.save(update_fields=['revocada', 'revocada_en'])
+
+    def save(self, *args, **kwargs):
+        if self.revocada and self.revocada_en is None:
+            self.revocada_en = timezone.now()
+        elif not self.revocada:
+            self.revocada_en = None
+        super().save(*args, **kwargs)
 
     def __str__(self):
         estado = "Revocada" if self.revocada else ("Activa" if self.esta_vigente else "Expirada")
