@@ -1,5 +1,7 @@
+from django.conf import settings
 from django.core.validators import MaxValueValidator, MinLengthValidator, MinValueValidator, RegexValidator
 from django.db import models
+from django.utils import timezone
 
 
 solo_letras = RegexValidator(
@@ -45,3 +47,35 @@ class Plato(models.Model):
 
     def __str__(self):
         return self.nombre
+
+
+class SesionUsuario(models.Model):
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='sesiones_registradas',
+    )
+    session_key = models.CharField(max_length=64, unique=True)
+    refresh_jti = models.CharField(max_length=255, unique=True)
+    access_jti = models.CharField(max_length=255, blank=True, default='')
+    creada_en = models.DateTimeField(auto_now_add=True)
+    expira_en = models.DateTimeField()
+    revocada = models.BooleanField(default=False)
+    revocada_en = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-creada_en']
+
+    @property
+    def esta_vigente(self):
+        return not self.revocada and self.expira_en > timezone.now()
+
+    def revocar(self):
+        if not self.revocada:
+            self.revocada = True
+            self.revocada_en = timezone.now()
+            self.save(update_fields=['revocada', 'revocada_en'])
+
+    def __str__(self):
+        estado = "Revocada" if self.revocada else ("Activa" if self.esta_vigente else "Expirada")
+        return f"{self.usuario.username} - {estado} ({self.session_key[:8]}...)"
